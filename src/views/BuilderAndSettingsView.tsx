@@ -1,4 +1,6 @@
 import React, { useMemo, useState } from 'react';
+import { SqliteSettingsPanel } from '../components/SqliteSettingsPanel';
+import type { SqliteSettings } from '../storage/sqliteEngine';
 import {
   AlertTriangle,
   ArrowDown,
@@ -203,6 +205,11 @@ export const BuilderAndSettingsView: React.FC<{
   onDisableBiometric?: () => Promise<void>;
   saveStatus?: 'idle' | 'saving' | 'saved' | 'error';
   hasUnsavedEdits?: boolean;
+  onRunSqliteIntegrityCheck?: () => Promise<{ ok: boolean; result: string; checkedAt: string }>;
+  onSyncSqliteToIdb?: () => Promise<{ ok: boolean; recordsCount?: number; error?: string }>;
+  onUpdateSqliteSettings?: (next: SqliteSettings) => Promise<SqliteSettings>;
+  onExportAutoZipNow?: (options?: { share?: boolean; overridePassword?: string }) => Promise<{ ok: boolean; error?: string }>;
+  onRestoreFromAutoZipState?: (state: MortakizState, sourceLabel: string) => Promise<{ ok: boolean; recordsCount?: number; error?: string }>;
   showToast: (msg: string) => void;
 }> = ({
   state,
@@ -229,6 +236,11 @@ export const BuilderAndSettingsView: React.FC<{
   onDisableBiometric,
   saveStatus,
   hasUnsavedEdits,
+  onRunSqliteIntegrityCheck,
+  onSyncSqliteToIdb,
+  onUpdateSqliteSettings,
+  onExportAutoZipNow,
+  onRestoreFromAutoZipState,
   showToast,
 }) => {
   const { activeKey, requestOwnerPermission } = useSecurity();
@@ -2540,6 +2552,28 @@ export const BuilderAndSettingsView: React.FC<{
             </div>
           </div>
 
+          <SqliteSettingsPanel
+            sqlite={health.sqlite}
+            biometricEnrolled={biometricStatus?.enrolled}
+            onVerifyPassword={onVerifyPassword}
+            onRunIntegrityCheck={onRunSqliteIntegrityCheck}
+            onSyncSqliteToIdb={onSyncSqliteToIdb}
+            onUpdateSettings={onUpdateSqliteSettings}
+            onExportAutoZipNow={onExportAutoZipNow}
+            onRestoreFromAutoZipState={onRestoreFromAutoZipState}
+            onTriggerExportEncryptedJson={() => {
+              setSubTab('backup');
+              setShowEncryptedExportBox(true);
+            }}
+            onTriggerImportEncryptedJson={(file) => {
+              setSubTab('backup');
+              const fakeEvent = {
+                target: { files: [file] },
+              } as unknown as React.ChangeEvent<HTMLInputElement>;
+              handleBackupFileSelected(fakeEvent);
+            }}
+          />
+
           {/* Storage Persistence API & Quota Status Card */}
           <SectionCard
             title="حماية التخزين الدائم وسعة قاعدة البيانات (IndexedDB + Persistence API)"
@@ -3149,6 +3183,27 @@ export const BuilderAndSettingsView: React.FC<{
       {/* =================================================================== */}
       {subTab === 'diagnostics_settings' && (
         <div className="space-y-5">
+          <SqliteSettingsPanel
+            sqlite={health.sqlite}
+            biometricEnrolled={biometricStatus?.enrolled}
+            onVerifyPassword={onVerifyPassword}
+            onRunIntegrityCheck={onRunSqliteIntegrityCheck}
+            onSyncSqliteToIdb={onSyncSqliteToIdb}
+            onUpdateSettings={onUpdateSqliteSettings}
+            onExportAutoZipNow={onExportAutoZipNow}
+            onRestoreFromAutoZipState={onRestoreFromAutoZipState}
+            onTriggerExportEncryptedJson={() => {
+              setSubTab('backup');
+              setShowEncryptedExportBox(true);
+            }}
+            onTriggerImportEncryptedJson={(file) => {
+              setSubTab('backup');
+              const fakeEvent = {
+                target: { files: [file] },
+              } as unknown as React.ChangeEvent<HTMLInputElement>;
+              handleBackupFileSelected(fakeEvent);
+            }}
+          />
           {/* Storage Integrity Diagnostics + PWA Update & Cache Isolation */}
           <SectionCard
             title="سلامة التخزين المحلي وإصدار التطبيق (IndexedDB v4 + OPFS + Cache)"

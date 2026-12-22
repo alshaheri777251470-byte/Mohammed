@@ -1,6 +1,7 @@
 import { CURRENT_SCHEMA_VERSION, createInitialState, DEFAULT_UNIT_CONFIGS } from '../data/initialState';
 import { ArchiveDocument, BackupSnapshot, EncryptedBackupBundle, MortakizState, TrashBinItem } from '../types/mortakiz';
 import { opfsDeleteBlob, opfsGetBlob, opfsGetStats, opfsPutBlob } from './opfsStorage';
+import type { SqliteDiagnostics } from './sqliteEngine';
 
 export const STORAGE_KEYS = {
   LEGACY_YAUMI: 'yaumireport-state-v2',
@@ -84,6 +85,7 @@ export interface StorageHealthReport {
   searchIndexCount?: number;
   cacheNames?: string[];
   cacheEntriesCount?: number;
+  sqlite?: SqliteDiagnostics;
 }
 
 export function countRecordsByModule(state: MortakizState): Record<string, number> {

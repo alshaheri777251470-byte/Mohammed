@@ -1,0 +1,19 @@
+<!-- Merge these keys into ios/App/App/Info.plist after running `npx cap add ios` on macOS -->
+<key>UIFileSharingEnabled</key>
+<true/>
+<key>LSSupportsOpeningDocumentsInPlace</key>
+<true/>
+<key>NSFaceIDUsageDescription</key>
+<string>يُستخدم Face ID للتحقق من هوية صاحب التطبيق قبل فتح الخزنة أو استعادة النسخ الاحتياطية من iCloud.</string>
+<key>NSUbiquitousContainers</key>
+<dict>
+  <key>iCloud.com.mortakiz.sharnamah</key>
+  <dict>
+    <key>NSUbiquitousContainerIsDocumentScopePublic</key>
+    <true/>
+    <key>NSUbiquitousContainerName</key>
+    <string>مرتكز</string>
+    <key>NSUbiquitousContainerSupportedFolderLevels</key>
+    <string>Any</string>
+  </dict>
+</dict>

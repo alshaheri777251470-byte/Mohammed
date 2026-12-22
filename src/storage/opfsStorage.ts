@@ -105,3 +105,54 @@ export async function opfsGetStats(): Promise<{
     return { supported: true, accessible: false, filesCount, totalBytes };
   }
 }
+
+const OPFS_SQLITE_DIR = 'mortakiz-sqlite';
+
+async function getSqliteDirectory(create = true): Promise<FileSystemDirectoryHandle | null> {
+  if (!isOpfsSupported()) return null;
+  try {
+    const root = await navigator.storage.getDirectory();
+    return await root.getDirectoryHandle(OPFS_SQLITE_DIR, { create });
+  } catch {
+    return null;
+  }
+}
+
+export async function opfsPutBinary(fileName: string, bytes: Uint8Array): Promise<boolean> {
+  const dir = await getSqliteDirectory(true);
+  if (!dir) return false;
+  try {
+    const fileHandle = await dir.getFileHandle(sanitizeFileName(fileName), { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(bytes as unknown as BufferSource);
+    await writable.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function opfsGetBinary(fileName: string): Promise<Uint8Array | null> {
+  const dir = await getSqliteDirectory(false);
+  if (!dir) return null;
+  try {
+    const fileHandle = await dir.getFileHandle(sanitizeFileName(fileName), { create: false });
+    const file = await fileHandle.getFile();
+    const buf = await file.arrayBuffer();
+    return new Uint8Array(buf);
+  } catch {
+    return null;
+  }
+}
+
+export async function opfsDeleteBinary(fileName: string): Promise<boolean> {
+  const dir = await getSqliteDirectory(false);
+  if (!dir) return false;
+  try {
+    await dir.removeEntry(sanitizeFileName(fileName));
+    return true;
+  } catch {
+    return false;
+  }
+}
+

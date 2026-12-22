@@ -14,7 +14,7 @@ export default defineConfig(() => {
         registerType: 'prompt',
         filename: 'service-worker.js',
         manifestFilename: 'manifest.webmanifest',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'sql-wasm.wasm'],
         manifest: {
           id: '/',
           name: 'نظام مرتكز – للإدارة والمعلومات والأرشفة الشاملة',
@@ -66,7 +66,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,png,svg,woff,woff2,webmanifest}'],
+          globPatterns: ['**/*.{js,css,html,png,svg,woff,woff2,webmanifest,wasm}'],
           globIgnores: ['**/favicon.ico', '**/assets/aistudio/**'],
           navigateFallback: '/index.html',
           cleanupOutdatedCaches: true,

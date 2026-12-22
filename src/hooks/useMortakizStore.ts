@@ -57,6 +57,16 @@ import {
   verifyBiometricAndUnwrapVaultKey,
 } from '../utils/biometricAuth';
 import { CURRENT_APP_VERSION } from '../utils/pwaUpdateManager';
+import {
+  saveSqliteSettings,
+  sqliteEngine,
+  SqliteSettings,
+} from '../storage/sqliteEngine';
+import {
+  AutoZipBackupEntry,
+  saveAutoEncryptedSqliteZipBackup,
+  shareEncryptedZipToFilesOrICloud,
+} from '../storage/sqliteZipBackup';
 
 export type ArrayCollectionKey =
   | 'units'
@@ -135,6 +145,7 @@ export function useMortakizStore() {
   const stateRef = useRef<MortakizState | null>(boot.state);
   const keyRef = useRef<CryptoKey | null>(null);
   const searchSyncTimerRef = useRef<number | null>(null);
+  const autoZipTimerRef = useRef<number | null>(null);
   const writeQueueRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const failedAttemptsRef = useRef<number>(0);
   const unlockBlockedUntilRef = useRef<number>(0);
@@ -173,6 +184,7 @@ export function useMortakizStore() {
     searchIndexCount: 0,
     cacheNames: [],
     cacheEntriesCount: 0,
+    sqlite: sqliteEngine.getDiagnostics(),
   }));
 
   const refreshBiometricStatus = useCallback(async () => {
@@ -228,6 +240,7 @@ export function useMortakizStore() {
       searchIndexCount: diag.searchIndexCount,
       cacheNames: diag.cacheNames,
       cacheEntriesCount: diag.cacheEntriesCount,
+      sqlite: sqliteEngine.getDiagnostics(),
     }));
   }, []);
 
@@ -242,6 +255,7 @@ export function useMortakizStore() {
     let active = true;
     (async () => {
       await requestPersistentStorage();
+      await sqliteEngine.init(keyRef.current);
       const syncRes = await syncAuthAndVaultFromIndexedDB();
       if (!active) return;
 
@@ -293,77 +307,71 @@ export function useMortakizStore() {
       try {
         // Offload heavy attachments to OPFS / IndexedDB blobs (encrypted when cryptoKey present)
         const compactState = await offloadArchiveBlobs(nextState, cryptoKey);
+        const sqliteDiagBefore = sqliteEngine.getDiagnostics();
+
+        // 1. PRIMARY WRITE: SQLite v1 (sole source of truth, atomic transaction, AES-256-GCM encrypted)
+        let sqliteOk = false;
+        if (!sqliteEngine.isAwaitingPassword()) {
+          const sqRes = await sqliteEngine.saveFullState(compactState, cryptoKey);
+          sqliteOk = sqRes.ok;
+          if (sqRes.ok && sqliteDiagBefore.settings.autoSyncToIdbMirror) {
+            await sqliteEngine.markIdbMirrorSynced(sqRes.recordsCount, cryptoKey);
+          }
+        }
+
+        // 2. ONE-WAY READ-ONLY MIRROR: SQLite -> IndexedDB (fast backup mirror; never IDB -> SQLite after migration)
+        const shouldMirrorToIdb = !sqliteOk || sqliteEngine.getDiagnostics().settings.autoSyncToIdbMirror;
         const serializedPlain = JSON.stringify(compactState);
 
-        if (cryptoKey) {
-          const payload = await encryptStringWithKey(serializedPlain, cryptoKey);
-          const res = await writePrimaryVaultRecord(STORAGE_KEYS.VAULT, payload);
-          if (!res.ok) {
-            setHealth((h) => ({ ...h, ok: false, lastError: res.error || 'فشل الحفظ المشفر في IndexedDB' }));
-            setSaveStatus('error');
-            showToast(`⚠️ ${res.error}`);
-            return false;
+        if (shouldMirrorToIdb) {
+          if (cryptoKey) {
+            const payload = await encryptStringWithKey(serializedPlain, cryptoKey);
+            const res = await writePrimaryVaultRecord(STORAGE_KEYS.VAULT, payload);
+            if (!res.ok && !sqliteOk) {
+              setHealth((h) => ({ ...h, ok: false, lastError: res.error || 'فشل الحفظ المشفر في SQLite/IndexedDB', sqlite: sqliteEngine.getDiagnostics() }));
+              setSaveStatus('error');
+              showToast(`⚠️ ${res.error}`);
+              return false;
+            }
+            // Ensure no plaintext copy of modern state remains exposed once encrypted vault succeeds
+            await deletePrimaryVaultRecord(STORAGE_KEYS.MORTAKIZ_PLAIN);
+          } else {
+            const res = await writePrimaryVaultRecord(STORAGE_KEYS.MORTAKIZ_PLAIN, serializedPlain);
+            if (!res.ok && !sqliteOk) {
+              setHealth((h) => ({ ...h, ok: false, lastError: res.error || 'فشل الحفظ المحلي في SQLite/IndexedDB', sqlite: sqliteEngine.getDiagnostics() }));
+              setSaveStatus('error');
+              showToast(`⚠️ ${res.error}`);
+              return false;
+            }
           }
-          // Ensure no plaintext copy of modern state remains exposed once encrypted vault succeeds
-          await deletePrimaryVaultRecord(STORAGE_KEYS.MORTAKIZ_PLAIN);
-          const [diag, baks] = await Promise.all([getStorageDiagnostics(), getLocalBackupsAsync()]);
-          setHealth((h) => ({
-            ...h,
-            ok: true,
-            lastError: null,
-            lastSavedAt: new Date().toISOString(),
-            usedBytes: computeLocalStorageBytes(),
-            encryptedVaultActive: true,
-            backupsCount: baks.length,
-            indexedDbActive: res.savedToIdb || diag.indexedDbSupported,
-            indexedDbVersion: diag.indexedDbVersion,
-            storagePersisted: diag.persisted,
-            storageUsageBytes: diag.usageBytes,
-            storageQuotaBytes: diag.quotaBytes,
-            opfsSupported: diag.opfsSupported,
-            opfsAccessible: diag.opfsAccessible,
-            opfsFilesCount: diag.opfsFilesCount,
-            opfsBytes: diag.opfsBytes,
-            attachmentMetaCount: diag.attachmentMetaCount,
-            searchIndexCount: diag.searchIndexCount,
-            cacheNames: diag.cacheNames,
-            cacheEntriesCount: diag.cacheEntriesCount,
-          }));
-          setSaveStatus('saved');
-          return true;
-        } else {
-          const res = await writePrimaryVaultRecord(STORAGE_KEYS.MORTAKIZ_PLAIN, serializedPlain);
-          if (!res.ok) {
-            setHealth((h) => ({ ...h, ok: false, lastError: res.error || 'فشل الحفظ المحلي في IndexedDB' }));
-            setSaveStatus('error');
-            showToast(`⚠️ ${res.error}`);
-            return false;
-          }
-          const [diag, baks] = await Promise.all([getStorageDiagnostics(), getLocalBackupsAsync()]);
-          setHealth((h) => ({
-            ...h,
-            ok: true,
-            lastError: null,
-            lastSavedAt: new Date().toISOString(),
-            usedBytes: computeLocalStorageBytes(),
-            backupsCount: baks.length,
-            indexedDbActive: res.savedToIdb || diag.indexedDbSupported,
-            indexedDbVersion: diag.indexedDbVersion,
-            storagePersisted: diag.persisted,
-            storageUsageBytes: diag.usageBytes,
-            storageQuotaBytes: diag.quotaBytes,
-            opfsSupported: diag.opfsSupported,
-            opfsAccessible: diag.opfsAccessible,
-            opfsFilesCount: diag.opfsFilesCount,
-            opfsBytes: diag.opfsBytes,
-            attachmentMetaCount: diag.attachmentMetaCount,
-            searchIndexCount: diag.searchIndexCount,
-            cacheNames: diag.cacheNames,
-            cacheEntriesCount: diag.cacheEntriesCount,
-          }));
-          setSaveStatus('saved');
-          return true;
         }
+
+        const [diag, baks] = await Promise.all([getStorageDiagnostics(), getLocalBackupsAsync()]);
+        setHealth((h) => ({
+          ...h,
+          ok: true,
+          lastError: null,
+          lastSavedAt: new Date().toISOString(),
+          usedBytes: computeLocalStorageBytes(),
+          encryptedVaultActive: Boolean(cryptoKey) || h.encryptedVaultActive,
+          backupsCount: baks.length,
+          indexedDbActive: diag.indexedDbSupported,
+          indexedDbVersion: diag.indexedDbVersion,
+          storagePersisted: diag.persisted,
+          storageUsageBytes: diag.usageBytes,
+          storageQuotaBytes: diag.quotaBytes,
+          opfsSupported: diag.opfsSupported,
+          opfsAccessible: diag.opfsAccessible,
+          opfsFilesCount: diag.opfsFilesCount,
+          opfsBytes: diag.opfsBytes,
+          attachmentMetaCount: diag.attachmentMetaCount,
+          searchIndexCount: diag.searchIndexCount,
+          cacheNames: diag.cacheNames,
+          cacheEntriesCount: diag.cacheEntriesCount,
+          sqlite: sqliteEngine.getDiagnostics(),
+        }));
+        setSaveStatus('saved');
+        return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'خطأ في تشفير وحفظ البيانات';
         setHealth((h) => ({ ...h, ok: false, lastError: msg }));
@@ -486,6 +494,17 @@ export function useMortakizStore() {
       searchSyncTimerRef.current = window.setTimeout(() => {
         syncSearchAndAttachmentIndexes(next).catch(() => {});
       }, 600);
+      // Automatic encrypted SQLite ZIP backup after every edit (debounced 1.8s, retains last 5 copies in "مرتكز" / Files / iCloud)
+      if (autoZipTimerRef.current) window.clearTimeout(autoZipTimerRef.current);
+      if (keyRef.current) {
+        const snapshotState = next;
+        const activeCryptoKey = keyRef.current;
+        autoZipTimerRef.current = window.setTimeout(() => {
+          saveAutoEncryptedSqliteZipBackup(snapshotState, activeCryptoKey, {
+            reason: logEntry ? `تعديل تلقائي: ${logEntry.moduleLabel}` : 'نسخة تلقائية بعد التعديل',
+          }).catch(() => {});
+        }, 1800);
+      }
     },
     [persistState]
   );
@@ -2068,6 +2087,13 @@ export function useMortakizStore() {
         setStateInternal(baseState);
         setMode('ready');
 
+        await sqliteEngine.unlockWithKey(key);
+        const migRes = await sqliteEngine.saveFullState(baseState, key, {
+          source: boot.migratedFromLegacy ? 'yaumireport-state-v2' : 'initial-setup-migration',
+        });
+        if (migRes.ok && sqliteEngine.getDiagnostics().settings.autoSyncToIdbMirror) {
+          await sqliteEngine.markIdbMirrorSynced(migRes.recordsCount, key);
+        }
         await persistState(baseState, key);
         if (boot.migratedFromLegacy) {
           await saveLocalBackupItem(baseState, 'نسخة أمان تلقائية عند الترقية المشفرة من yaumireport-state-v2', key);
@@ -2075,7 +2101,9 @@ export function useMortakizStore() {
           await saveLocalBackupItem(baseState, 'نسخة أمان أولية مشفرة عند تفعيل كلمة المرور', key);
         }
         await refreshHealth();
-        showToast('تم تأمين الخزنة المحلية بالتشفير وحفظ جميع السجلات في IndexedDB بنجاح');
+        showToast(
+          migRes.message || 'تم تأمين الخزنة المحلية بالتشفير وحفظ جميع السجلات في SQLite بنجاح'
+        );
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'تعذر إعداد التشفير المحلي.' };
@@ -2121,7 +2149,12 @@ export function useMortakizStore() {
         const verifier = await deriveAuthVerifier(trimmed, salt);
         const key = await deriveAesKey(trimmed, salt);
 
-        // Encrypt & write atomically to IndexedDB v4 + OPFS before flipping app mode
+        // Encrypt & write atomically to primary SQLite v1 + one-way IndexedDB mirror before flipping app mode
+        await sqliteEngine.unlockWithKey(key);
+        const migRes = await sqliteEngine.saveFullState(withAuditLog, key, { source: `first-run-restore:${sourceLabel}` });
+        if (migRes.ok && sqliteEngine.getDiagnostics().settings.autoSyncToIdbMirror) {
+          await sqliteEngine.markIdbMirrorSynced(migRes.recordsCount, key);
+        }
         const savedOk = await persistState(withAuditLog, key);
         if (!savedOk) {
           return { ok: false, error: 'تعذر حفظ البيانات المستعادة في قاعدة بيانات الجهاز — لم يتم تعديل الحالة.' };
@@ -2191,13 +2224,41 @@ export function useMortakizStore() {
           await deletePrimaryVaultRecord(STORAGE_KEYS.PIN_HASH);
         }
 
-        const rawVault = await readPrimaryVaultRecord(STORAGE_KEYS.VAULT);
-        let decodedState: MortakizState;
-        if (rawVault) {
-          const plainStr = await decryptStringWithKey(rawVault, key);
-          decodedState = migrateStateSafely(JSON.parse(plainStr));
+        // Unlock SQLite primary database first (source of truth)
+        await sqliteEngine.unlockWithKey(key);
+        const sqDiag = sqliteEngine.getDiagnostics();
+        let decodedState: MortakizState | null = null;
+        let migrationToastMsg: string | null = null;
+
+        if (sqDiag.initialized && sqDiag.migrated) {
+          decodedState = await sqliteEngine.loadFullState(key);
+        }
+
+        // One-time automatic migration: IndexedDB/localStorage -> SQLite (only when SQLite not yet migrated/populated)
+        if (!decodedState) {
+          const rawVault = await readPrimaryVaultRecord(STORAGE_KEYS.VAULT);
+          if (rawVault) {
+            const plainStr = await decryptStringWithKey(rawVault, key);
+            decodedState = migrateStateSafely(JSON.parse(plainStr));
+          } else {
+            decodedState = stateRef.current || createInitialState();
+          }
+          const migRes = await sqliteEngine.saveFullState(decodedState, key, {
+            source: rawVault ? 'indexeddb-vault-v4' : 'initial-state',
+          });
+          if (migRes.ok) {
+            const verify = await sqliteEngine.verifyMigrationIntegrity();
+            if (verify.ok) {
+              migrationToastMsg = `تم النقل إلى SQLite بنجاح - عدد السجلات: ${migRes.recordsCount}`;
+              // Only remove redundant plaintext mirror AFTER verified SQLite migration + PRAGMA integrity_check === 'ok'
+              await deletePrimaryVaultRecord(STORAGE_KEYS.MORTAKIZ_PLAIN);
+              if (sqliteEngine.getDiagnostics().settings.autoSyncToIdbMirror) {
+                await sqliteEngine.markIdbMirrorSynced(migRes.recordsCount, key);
+              }
+            }
+          }
         } else {
-          decodedState = stateRef.current || createInitialState();
+          decodedState = migrateStateSafely(decodedState);
         }
 
         keyRef.current = key;
@@ -2208,12 +2269,16 @@ export function useMortakizStore() {
         lastActivityRef.current = Date.now();
         await persistState(decodedState, key);
         await refreshBiometricStatus();
+        await refreshHealth();
+        if (migrationToastMsg) {
+          showToast(migrationToastMsg);
+        }
         return { ok: true };
       } catch {
         return { ok: false, error: 'تعذر فك التشفير. تأكد من صحة كلمة المرور أو سلامة الخزنة.' };
       }
     },
-    [persistState, refreshBiometricStatus, verifyStoredPassword]
+    [persistState, refreshBiometricStatus, refreshHealth, verifyStoredPassword]
   );
 
   const unlockWithBiometric = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
@@ -2222,13 +2287,29 @@ export function useMortakizStore() {
       if (!bioRes.ok || !bioRes.key) {
         return { ok: false, error: bioRes.error || 'تعذر التحقق بالبصمة الحيوية' };
       }
-      const rawVault = await readPrimaryVaultRecord(STORAGE_KEYS.VAULT);
-      let decodedState: MortakizState;
-      if (rawVault) {
-        const plainStr = await decryptStringWithKey(rawVault, bioRes.key);
-        decodedState = migrateStateSafely(JSON.parse(plainStr));
+      await sqliteEngine.unlockWithKey(bioRes.key);
+      let decodedState: MortakizState | null = null;
+      if (sqliteEngine.getDiagnostics().initialized && sqliteEngine.getDiagnostics().migrated) {
+        decodedState = await sqliteEngine.loadFullState(bioRes.key);
+      }
+      if (!decodedState) {
+        const rawVault = await readPrimaryVaultRecord(STORAGE_KEYS.VAULT);
+        if (rawVault) {
+          const plainStr = await decryptStringWithKey(rawVault, bioRes.key);
+          decodedState = migrateStateSafely(JSON.parse(plainStr));
+        } else {
+          decodedState = stateRef.current || createInitialState();
+        }
+        const migRes = await sqliteEngine.saveFullState(decodedState, bioRes.key, { source: 'biometric-unlock-migration' });
+        if (migRes.ok) {
+          const verify = await sqliteEngine.verifyMigrationIntegrity();
+          if (verify.ok) {
+            await deletePrimaryVaultRecord(STORAGE_KEYS.MORTAKIZ_PLAIN);
+            showToast(`تم النقل إلى SQLite بنجاح - عدد السجلات: ${migRes.recordsCount}`);
+          }
+        }
       } else {
-        decodedState = stateRef.current || createInitialState();
+        decodedState = migrateStateSafely(decodedState);
       }
       keyRef.current = bioRes.key;
       setActiveKey(bioRes.key);
@@ -2237,6 +2318,7 @@ export function useMortakizStore() {
       lastActivityRef.current = Date.now();
       await persistState(decodedState, bioRes.key);
       await refreshBiometricStatus();
+      await refreshHealth();
       showToast('تم فتح الخزنة ببصمة الوجه / الإصبع بنجاح');
       return { ok: true };
     } catch {
@@ -2245,7 +2327,7 @@ export function useMortakizStore() {
         error: 'تعذر فك تشفير الخزنة بالمفتاح الحيوي. يرجى الدخول بكلمة المرور وإعادة ربط البصمة.',
       };
     }
-  }, [persistState, refreshBiometricStatus, showToast]);
+  }, [persistState, refreshBiometricStatus, refreshHealth, showToast]);
 
   const enrollBiometric = useCallback(
     async (verifiedPassword: string): Promise<{ ok: boolean; error?: string }> => {
@@ -2405,9 +2487,67 @@ export function useMortakizStore() {
   );
 
   const exportFullBackupPayload = useCallback(async () => {
-    if (!stateRef.current) return null;
-    return createFullBackupSnapshot(stateRef.current, keyRef.current);
+    // Prefer reading directly from primary SQLite when available
+    let sourceState = stateRef.current;
+    if (sqliteEngine.isReady() && sqliteEngine.getDiagnostics().migrated) {
+      const fromSqlite = await sqliteEngine.loadFullState(keyRef.current);
+      if (fromSqlite) sourceState = migrateStateSafely(fromSqlite);
+    }
+    if (!sourceState) return null;
+    return createFullBackupSnapshot(sourceState, keyRef.current);
   }, []);
+
+  const runSqliteIntegrityCheckNow = useCallback(async () => {
+    await sqliteEngine.init(keyRef.current);
+    const res = await sqliteEngine.runIntegrityCheck();
+    await refreshHealth();
+    showToast(res.ok ? `فحص سلامة SQLite ناجح: ${res.result}` : `⚠️ تنبيه سلامة SQLite: ${res.result}`);
+    return res;
+  }, [refreshHealth, showToast]);
+
+  const syncSqliteToIdbNow = useCallback(async () => {
+    if (!stateRef.current) return { ok: false, error: 'النظام مقفل' };
+    try {
+      await sqliteEngine.init(keyRef.current);
+      const fromSqlite = (await sqliteEngine.loadFullState(keyRef.current)) || stateRef.current;
+      const compact = await offloadArchiveBlobs(fromSqlite, keyRef.current);
+      const serialized = JSON.stringify(compact);
+      if (keyRef.current) {
+        const enc = await encryptStringWithKey(serialized, keyRef.current);
+        await writePrimaryVaultRecord(STORAGE_KEYS.VAULT, enc);
+        await deletePrimaryVaultRecord(STORAGE_KEYS.MORTAKIZ_PLAIN);
+      } else {
+        await writePrimaryVaultRecord(STORAGE_KEYS.MORTAKIZ_PLAIN, serialized);
+      }
+      await syncSearchAndAttachmentIndexes(compact);
+      const total = getTotalRecordsCount(compact);
+      await sqliteEngine.markIdbMirrorSynced(total, keyRef.current);
+      await refreshHealth();
+      showToast(`تمت مزامنة SQLite ← IndexedDB (نسخة قراءة سريعة) · ${total} سجل`);
+      return { ok: true, recordsCount: total };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذرت المزامنة';
+      showToast(`⚠️ ${msg}`);
+      return { ok: false, error: msg };
+    }
+  }, [refreshHealth, showToast]);
+
+  const updateSqliteSettingsNow = useCallback(
+    async (next: SqliteSettings) => {
+      const saved = saveSqliteSettings(next);
+      // Re-persist current SQLite state to reflect encryption-at-rest toggle cleanly
+      if (stateRef.current && sqliteEngine.isReady()) {
+        const sqRes = await sqliteEngine.saveFullState(stateRef.current, keyRef.current);
+        if (sqRes.ok && saved.autoSyncToIdbMirror) {
+          await sqliteEngine.markIdbMirrorSynced(sqRes.recordsCount, keyRef.current);
+        }
+      }
+      await refreshHealth();
+      showToast('تم حفظ إعدادات قاعدة بيانات SQLite بنجاح');
+      return saved;
+    },
+    [refreshHealth, showToast]
+  );
 
   const createEncryptedLocalBackup = useCallback(
     async (reason: string) => {
@@ -2417,6 +2557,58 @@ export function useMortakizStore() {
       return res;
     },
     [refreshHealth]
+  );
+
+  const exportAutoZipBackupNow = useCallback(
+    async (options?: { share?: boolean; overridePassword?: string }): Promise<{ ok: boolean; entry?: AutoZipBackupEntry; error?: string }> => {
+      if (!stateRef.current) return { ok: false, error: 'النظام مقفل حالياً' };
+      const res = await saveAutoEncryptedSqliteZipBackup(stateRef.current, keyRef.current, {
+        reason: 'نسخة احتياطية فورية (تصدير نسخة الآن)',
+        overridePassword: options?.overridePassword,
+      });
+      if (!res.ok || !res.entry) {
+        showToast(`⚠️ ${res.error || 'تعذر إنشاء النسخة الاحتياطية المشفرة'}`);
+        return { ok: false, error: res.error };
+      }
+      if (options?.share !== false) {
+        await shareEncryptedZipToFilesOrICloud(res.entry, res.bytes);
+      }
+      markZipBackupExported();
+      await refreshHealth();
+      showToast(`تم حفظ نسخة ZIP مشفرة لقاعدة SQLite في مجلد "مرتكز" (${res.entry.recordsCount} سجل)`);
+      return { ok: true, entry: res.entry };
+    },
+    [markZipBackupExported, refreshHealth, showToast]
+  );
+
+  const restoreFromAutoZipState = useCallback(
+    async (incomingState: MortakizState, sourceLabel: string): Promise<{ ok: boolean; recordsCount?: number; error?: string }> => {
+      try {
+        const migrated = migrateStateSafely(incomingState);
+        const sqRes = await sqliteEngine.saveFullState(migrated, keyRef.current, {
+          source: `icloud-zip-restore:${sourceLabel}`,
+        });
+        if (!sqRes.ok) {
+          return { ok: false, error: sqRes.error || 'فشل الحفظ داخل SQLite' };
+        }
+        const verify = await sqliteEngine.verifyMigrationIntegrity();
+        if (!verify.ok) {
+          return { ok: false, error: `فشل التحقق من سلامة SQLite بعد الاستعادة: ${verify.integrityResult}` };
+        }
+        stateRef.current = migrated;
+        setStateInternal(migrated);
+        await persistState(migrated, keyRef.current);
+        if (sqliteEngine.getDiagnostics().settings.autoSyncToIdbMirror) {
+          await sqliteEngine.markIdbMirrorSynced(sqRes.recordsCount, keyRef.current);
+        }
+        await refreshHealth();
+        showToast(`تمت الاستعادة إلى SQLite بنجاح - عدد السجلات: ${sqRes.recordsCount}`);
+        return { ok: true, recordsCount: sqRes.recordsCount };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'فشلت الاستعادة' };
+      }
+    },
+    [persistState, refreshHealth, showToast]
   );
 
   return {
@@ -2465,5 +2657,10 @@ export function useMortakizStore() {
     dismissBackupReminder,
     requestPersistentStorageNow,
     refreshHealth,
+    runSqliteIntegrityCheckNow,
+    syncSqliteToIdbNow,
+    updateSqliteSettingsNow,
+    exportAutoZipBackupNow,
+    restoreFromAutoZipState,
   };
 }

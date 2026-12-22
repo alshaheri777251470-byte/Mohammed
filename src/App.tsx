@@ -1791,6 +1791,11 @@ const AppInner: React.FC<{ store: StoreType }> = ({ store }) => {
           onDisableBiometric={store.disableBiometric}
           saveStatus={store.saveStatus}
           hasUnsavedEdits={hasUnsavedEdits}
+          onRunSqliteIntegrityCheck={store.runSqliteIntegrityCheckNow}
+          onSyncSqliteToIdb={store.syncSqliteToIdbNow}
+          onUpdateSqliteSettings={store.updateSqliteSettingsNow}
+          onExportAutoZipNow={store.exportAutoZipBackupNow}
+          onRestoreFromAutoZipState={store.restoreFromAutoZipState}
           showToast={showToast}
         />
       );
@@ -2082,7 +2087,11 @@ const AppInner: React.FC<{ store: StoreType }> = ({ store }) => {
               <span className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
                 <HardDrive className="h-3 w-3 text-teal-600" />
                 <span>
-                  {health.indexedDbActive ? 'IDB' : 'LS'}
+                  {health.sqlite?.initialized
+                    ? 'SQLite'
+                    : health.indexedDbActive
+                      ? 'IDB'
+                      : 'LS'}
                   {health.storageQuotaBytes && health.storageQuotaBytes > 0
                     ? ` · ${Math.min(100, Math.round(((health.storageUsageBytes || 0) / health.storageQuotaBytes) * 100))}%`
                     : ''}
