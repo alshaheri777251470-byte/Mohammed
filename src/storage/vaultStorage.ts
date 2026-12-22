@@ -297,6 +297,10 @@ function openVaultDB(): Promise<IDBDatabase | null> {
 export async function idbGet<T = string>(storeName: IdbStoreName, key: string): Promise<T | null> {
   const db = await openVaultDB();
   if (!db) return null;
+  if (!db.objectStoreNames.contains(storeName)) {
+    db.close();
+    return null;
+  }
   try {
     return await new Promise<T | null>((resolve) => {
       const tx = db.transaction(storeName, 'readonly');
@@ -316,6 +320,10 @@ export async function idbGet<T = string>(storeName: IdbStoreName, key: string): 
 export async function idbGetAll<T = unknown>(storeName: IdbStoreName): Promise<T[]> {
   const db = await openVaultDB();
   if (!db) return [];
+  if (!db.objectStoreNames.contains(storeName)) {
+    db.close();
+    return [];
+  }
   try {
     return await new Promise<T[]>((resolve) => {
       const tx = db.transaction(storeName, 'readonly');
@@ -335,6 +343,10 @@ export async function idbGetAll<T = unknown>(storeName: IdbStoreName): Promise<T
 export async function idbPut(storeName: IdbStoreName, key: string | undefined, val: unknown): Promise<boolean> {
   const db = await openVaultDB();
   if (!db) return false;
+  if (!db.objectStoreNames.contains(storeName)) {
+    db.close();
+    return false;
+  }
   try {
     return await new Promise<boolean>((resolve) => {
       const tx = db.transaction(storeName, 'readwrite');
@@ -366,6 +378,10 @@ export async function idbPut(storeName: IdbStoreName, key: string | undefined, v
 export async function idbDelete(storeName: IdbStoreName, key: string): Promise<boolean> {
   const db = await openVaultDB();
   if (!db) return false;
+  if (!db.objectStoreNames.contains(storeName)) {
+    db.close();
+    return false;
+  }
   try {
     return await new Promise<boolean>((resolve) => {
       const tx = db.transaction(storeName, 'readwrite');
@@ -389,13 +405,79 @@ export async function idbDelete(storeName: IdbStoreName, key: string): Promise<b
   }
 }
 
+const APP_VERSIONS_KV_KEY = 'mortakiz_app_versions_kv_v1';
+const APP_VERSIONS_LS_KEY = 'mortakiz_app_versions_v1';
+
+function mergeAppVersionEntries(lists: AppVersionEntry[][]): AppVersionEntry[] {
+  const byVersion = new Map<string, AppVersionEntry>();
+  for (const list of lists) {
+    for (const item of list) {
+      if (!item || typeof item.version !== 'string' || !item.version.trim()) continue;
+      const prev = byVersion.get(item.version);
+      if (!prev || (item.installedAt || '') >= (prev.installedAt || '')) {
+        byVersion.set(item.version, item);
+      }
+    }
+  }
+  return Array.from(byVersion.values())
+    .sort((a, b) => (b.installedAt || '').localeCompare(a.installedAt || ''))
+    .slice(0, 20);
+}
+
+function readAppVersionsFromLocalStorage(): AppVersionEntry[] {
+  try {
+    const raw = localStorage.getItem(APP_VERSIONS_LS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as AppVersionEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function saveAppVersionHistory(entry: AppVersionEntry): Promise<boolean> {
-  return idbPut('app_versions', undefined, entry);
+  const okPrimary = await idbPut('app_versions', undefined, entry);
+  if (okPrimary) return true;
+
+  // Fallback for legacy IDB v4 instances missing the `app_versions` store (without altering DB version/data)
+  let kvExisting: AppVersionEntry[] = [];
+  try {
+    const rawKv = await idbGet<string>('kv', APP_VERSIONS_KV_KEY);
+    if (rawKv) {
+      const parsed = JSON.parse(rawKv);
+      if (Array.isArray(parsed)) kvExisting = parsed as AppVersionEntry[];
+    }
+  } catch {
+    kvExisting = [];
+  }
+  const merged = mergeAppVersionEntries([[entry], kvExisting, readAppVersionsFromLocalStorage()]);
+  const okKv = await idbPut('kv', APP_VERSIONS_KV_KEY, JSON.stringify(merged));
+  if (okKv) return true;
+
+  try {
+    localStorage.setItem(APP_VERSIONS_LS_KEY, JSON.stringify(merged));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function getAppVersionHistory(): Promise<AppVersionEntry[]> {
-  const list = await idbGetAll<AppVersionEntry>('app_versions');
-  return list.sort((a, b) => (b.installedAt || '').localeCompare(a.installedAt || ''));
+  const primary = await idbGetAll<AppVersionEntry>('app_versions');
+  if (primary.length > 0) {
+    return mergeAppVersionEntries([primary]);
+  }
+  let kvExisting: AppVersionEntry[] = [];
+  try {
+    const rawKv = await idbGet<string>('kv', APP_VERSIONS_KV_KEY);
+    if (rawKv) {
+      const parsed = JSON.parse(rawKv);
+      if (Array.isArray(parsed)) kvExisting = parsed as AppVersionEntry[];
+    }
+  } catch {
+    kvExisting = [];
+  }
+  return mergeAppVersionEntries([primary, kvExisting, readAppVersionsFromLocalStorage()]);
 }
 
 export async function syncSearchAndAttachmentIndexes(state: MortakizState): Promise<void> {

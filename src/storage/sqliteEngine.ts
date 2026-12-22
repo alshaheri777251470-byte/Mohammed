@@ -710,7 +710,7 @@ class MortakizSqliteEngine {
       await b.run('DELETE FROM meta');
       await b.run(
         'INSERT INTO meta (id, schema_version, system_name, uzlah, encrypted, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        ['main', state.meta.schemaVersion || 1, state.meta.systemName, state.meta.uzlah, metaEnc.encrypted, metaEnc.payload, now]
+        ['main', state.meta.schemaVersion || 1, state.meta.systemName || '', state.meta.uzlah || '', metaEnc.encrypted, metaEnc.payload, now]
       );
 
       // 2. central_info (scalar fields only)
@@ -725,7 +725,7 @@ class MortakizSqliteEngine {
       await b.run('DELETE FROM central_info');
       await b.run(
         'INSERT INTO central_info (id, manager_name, encrypted, payload, updated_at) VALUES (?, ?, ?, ?, ?)',
-        ['main', state.central.managerName, centralEnc.encrypted, centralEnc.payload, now]
+        ['main', state.central.managerName || '', centralEnc.encrypted, centralEnc.payload, now]
       );
 
       // 3-5. org_structure, committees, decisions
@@ -760,7 +760,7 @@ class MortakizSqliteEngine {
         const e = await enc(u);
         await b.run(
           'INSERT INTO units (id, name, parent_id, village_id, status, archived, encrypted, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [u.id, u.name, u.parentId || '', u.villageId || '', u.status || '', u.archived ? 1 : 0, e.encrypted, e.payload, u.updatedAt || now]
+          [u.id, u.name || '', u.parentId || '', u.villageId || '', u.status || '', u.archived ? 1 : 0, e.encrypted, e.payload, u.updatedAt || now]
         );
       }
 
@@ -770,7 +770,7 @@ class MortakizSqliteEngine {
         const e = await enc(v);
         await b.run(
           'INSERT INTO villages (id, code, name, uzlah, pop, archived, encrypted, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [v.id, v.code, v.name, v.uzlah || '', Number(v.pop || 0), v.archived ? 1 : 0, e.encrypted, e.payload, v.updatedAt || now]
+          [v.id, v.code || '', v.name || '', v.uzlah || '', Number(v.pop || 0), v.archived ? 1 : 0, e.encrypted, e.payload, v.updatedAt || now]
         );
       }
 

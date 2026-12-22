@@ -402,6 +402,14 @@ export function useMortakizStore() {
   }, [mode, persistState]);
 
   const lockVault = useCallback(() => {
+    if (searchSyncTimerRef.current) {
+      window.clearTimeout(searchSyncTimerRef.current);
+      searchSyncTimerRef.current = null;
+    }
+    if (autoZipTimerRef.current) {
+      window.clearTimeout(autoZipTimerRef.current);
+      autoZipTimerRef.current = null;
+    }
     if (stateRef.current && keyRef.current) {
       persistState(stateRef.current, keyRef.current).catch(() => {});
     }
@@ -410,6 +418,13 @@ export function useMortakizStore() {
     setStateInternal(null);
     setMode('locked');
   }, [persistState]);
+
+  useEffect(() => {
+    return () => {
+      if (searchSyncTimerRef.current) window.clearTimeout(searchSyncTimerRef.current);
+      if (autoZipTimerRef.current) window.clearTimeout(autoZipTimerRef.current);
+    };
+  }, []);
 
   // Automatic inactivity logout / lock
   const autoLockMinutes = state?.meta.autoLockMinutes ?? 5;
@@ -2084,6 +2099,7 @@ export function useMortakizStore() {
         const baseState = stateRef.current || createInitialState();
         keyRef.current = key;
         setActiveKey(key);
+        stateRef.current = baseState;
         setStateInternal(baseState);
         setMode('ready');
 
@@ -2278,7 +2294,7 @@ export function useMortakizStore() {
         return { ok: false, error: 'تعذر فك التشفير. تأكد من صحة كلمة المرور أو سلامة الخزنة.' };
       }
     },
-    [persistState, refreshBiometricStatus, refreshHealth, verifyStoredPassword]
+    [persistState, refreshBiometricStatus, refreshHealth, showToast, verifyStoredPassword]
   );
 
   const unlockWithBiometric = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
@@ -2313,6 +2329,7 @@ export function useMortakizStore() {
       }
       keyRef.current = bioRes.key;
       setActiveKey(bioRes.key);
+      stateRef.current = decodedState;
       setStateInternal(decodedState);
       setMode('ready');
       lastActivityRef.current = Date.now();
@@ -2445,6 +2462,7 @@ export function useMortakizStore() {
       ...hydrated,
       meta: { ...hydrated.meta, biometricEnabled: false },
     };
+    stateRef.current = nextDisabled;
     setStateInternal(nextDisabled);
     await persistState(nextDisabled, null);
     await refreshBiometricStatus();
@@ -2570,12 +2588,20 @@ export function useMortakizStore() {
         showToast(`⚠️ ${res.error || 'تعذر إنشاء النسخة الاحتياطية المشفرة'}`);
         return { ok: false, error: res.error };
       }
+      let shareWarning: string | undefined;
       if (options?.share !== false) {
-        await shareEncryptedZipToFilesOrICloud(res.entry, res.bytes);
+        const shareRes = await shareEncryptedZipToFilesOrICloud(res.entry, res.bytes);
+        if (!shareRes.ok && shareRes.error) {
+          shareWarning = shareRes.error;
+        }
       }
       markZipBackupExported();
       await refreshHealth();
-      showToast(`تم حفظ نسخة ZIP مشفرة لقاعدة SQLite في مجلد "مرتكز" (${res.entry.recordsCount} سجل)`);
+      if (shareWarning) {
+        showToast(`تم حفظ النسخة محلياً في "مرتكز" لكن تعذرت المشاركة: ${shareWarning}`);
+      } else {
+        showToast(`تم حفظ نسخة ZIP مشفرة لقاعدة SQLite في مجلد "مرتكز" (${res.entry.recordsCount} سجل)`);
+      }
       return { ok: true, entry: res.entry };
     },
     [markZipBackupExported, refreshHealth, showToast]

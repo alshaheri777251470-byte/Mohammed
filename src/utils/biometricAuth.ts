@@ -56,17 +56,36 @@ export async function isBiometricPlatformSupported(): Promise<{
         reason: 'تتطلب البصمة (Face ID / Touch ID) تشغيل التطبيق عبر رابط HTTPS آمن.',
       };
     }
-    const available = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+    let timeoutId: number | undefined;
+    const probeResult = await Promise.race<boolean | 'timeout'>([
+      PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(),
+      new Promise<'timeout'>((resolve) => {
+        timeoutId = window.setTimeout(() => resolve('timeout'), 2500);
+      }),
+    ]).finally(() => {
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+    });
+    if (probeResult === 'timeout') {
+      return {
+        supported: true,
+        platformAvailable: false,
+        reason: 'انتهت مهلة فحص مستشعر البصمة في هذه النافذة — افتح التطبيق مباشرة عبر HTTPS.',
+      };
+    }
     return {
       supported: true,
-      platformAvailable: available,
-      reason: available ? undefined : 'لا يتوفر مستشعر بصمة أو رمز جهاز مفعل في هذا المتصفح.',
+      platformAvailable: probeResult,
+      reason: probeResult ? undefined : 'لا يتوفر مستشعر بصمة أو رمز جهاز مفعل في هذا المتصفح.',
     };
-  } catch {
+  } catch (err) {
+    const isPermError =
+      err instanceof DOMException && (err.name === 'SecurityError' || err.name === 'NotAllowedError');
     return {
-      supported: false,
+      supported: isPermError,
       platformAvailable: false,
-      reason: 'تعذر فحص دعم المصادقة الحيوية في الجهاز.',
+      reason: isPermError
+        ? 'تم تقييد فحص البصمة بسياسة الأمان (افتح التطبيق مباشرة خارج الإطار عبر HTTPS).'
+        : 'تعذر فحص دعم المصادقة الحيوية في الجهاز.',
     };
   }
 }

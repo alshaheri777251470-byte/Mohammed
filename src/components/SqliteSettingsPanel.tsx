@@ -89,7 +89,7 @@ export const SqliteSettingsPanel: React.FC<{
 
   useEffect(() => {
     loadRing();
-  }, [sqlite?.lastSyncedToIdbAt]);
+  }, [sqlite?.lastSyncedToIdbAt, sqlite?.fileSizeBytes]);
 
   if (!sqlite) return null;
 
@@ -243,7 +243,39 @@ export const SqliteSettingsPanel: React.FC<{
       return;
     }
     const buf = new Uint8Array(await file.arrayBuffer());
-    await executeZipRestore(buf, file.name);
+    const decrypted = await validateAndDecryptSqliteZip(buf, activeKey);
+    if (
+      !decrypted.valid &&
+      (decrypted.manifest?.app as string | undefined) === 'MortakizZipBackup'
+    ) {
+      onTriggerImportEncryptedJson(file);
+      setShowRestoreDrawer(false);
+      return;
+    }
+    if (!decrypted.valid || !decrypted.snapshot) {
+      if (decrypted.needsPassword) {
+        setPendingZipBytes({ bytes: buf, name: file.name });
+      }
+      setRestoreErr(decrypted.error || 'تعذر التحقق من النسخة المشفرة.');
+      return;
+    }
+    if (!onRestoreFromAutoZipState) return;
+    setRestoreBusy(true);
+    setRestoreErr('');
+    setRestoreMsg('');
+    try {
+      const res = await onRestoreFromAutoZipState(decrypted.snapshot.state, file.name);
+      if (!res.ok) {
+        setRestoreErr(res.error || 'تعذرت الاستعادة إلى SQLite.');
+        return;
+      }
+      setPendingZipBytes(null);
+      setRestoreZipPassword('');
+      setRestoreMsg(`تمت استعادة ${res.recordsCount || 0} سجل إلى SQLite بنجاح ✓`);
+      loadRing();
+    } finally {
+      setRestoreBusy(false);
+    }
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {

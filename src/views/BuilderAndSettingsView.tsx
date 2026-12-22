@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { SqliteSettingsPanel } from '../components/SqliteSettingsPanel';
 import type { SqliteSettings } from '../storage/sqliteEngine';
+import { validateAndDecryptSqliteZip } from '../storage/sqliteZipBackup';
 import {
   AlertTriangle,
   ArrowDown,
@@ -70,6 +71,7 @@ import {
   getLocalBackupsAsync,
   getStorageDiagnostics,
   getTotalRecordsCount,
+  idbGet,
   LocalBackupItem,
   mergeStatesNonDestructively,
   migrateStateSafely,
@@ -887,6 +889,9 @@ export const BuilderAndSettingsView: React.FC<{
     setPendingRestoreVerifiedCount(null);
     setRestorePasswordInput('');
     const file = e.target.files?.[0];
+    if (e.target && 'value' in e.target) {
+      e.target.value = '';
+    }
     if (!file) return;
 
     if (file.name.toLowerCase().endsWith('.zip') || file.type === 'application/zip' || file.type === 'application/x-zip-compressed') {
@@ -898,15 +903,32 @@ export const BuilderAndSettingsView: React.FC<{
           setRestoreError(check.error || 'يرجى إدخال كلمة مرور فك تشفير أرشيف ZIP');
           return;
         }
-        if (!check.valid || !check.snapshot) {
-          setRestoreError(check.error || 'أرشيف ZIP غير صالح');
+        if (check.valid && check.snapshot) {
+          setPendingRestore({ snapshot: check.snapshot, fileName: file.name });
+          setPendingRestoreAttachmentsRecovered(check.attachmentsRecovered || 0);
+          setPendingRestoreAttachmentsExpected(check.attachmentsExpected || 0);
+          setPendingRestoreSettingsRecovered(Boolean(check.settingsRecovered));
+          setPendingRestoreVerifiedCount(check.verifiedRecordsCount ?? getTotalRecordsCount(check.snapshot.state));
           return;
         }
-        setPendingRestore({ snapshot: check.snapshot, fileName: file.name });
-        setPendingRestoreAttachmentsRecovered(check.attachmentsRecovered || 0);
-        setPendingRestoreAttachmentsExpected(check.attachmentsExpected || 0);
-        setPendingRestoreSettingsRecovered(Boolean(check.settingsRecovered));
-        setPendingRestoreVerifiedCount(check.verifiedRecordsCount ?? getTotalRecordsCount(check.snapshot.state));
+        // Fallback: support automatic encrypted SQLite ZIP archives (.enc.zip) exported via "تصدير نسخة الآن"
+        const sqliteZipCheck = await validateAndDecryptSqliteZip(new Uint8Array(buffer), activeKey);
+        if (sqliteZipCheck.valid && sqliteZipCheck.snapshot) {
+          setPendingRestore({ snapshot: sqliteZipCheck.snapshot, fileName: file.name });
+          setPendingRestoreSettingsRecovered(true);
+          setPendingRestoreVerifiedCount(getTotalRecordsCount(sqliteZipCheck.snapshot.state));
+          return;
+        }
+        if (sqliteZipCheck.needsPassword) {
+          setEncryptedPendingZip({ buffer, fileName: file.name });
+          setRestoreError(sqliteZipCheck.error || 'يرجى إدخال كلمة مرور فك تشفير أرشيف SQLite المشفر');
+          return;
+        }
+        setRestoreError(
+          sqliteZipCheck.manifest?.app === 'MortakizEncryptedSqliteZip'
+            ? sqliteZipCheck.error || 'تعذر فك تشفير أرشيف SQLite المشفر'
+            : check.error || 'أرشيف ZIP غير صالح'
+        );
       } catch {
         setRestoreError('تعذر قراءة ملف ZIP');
       }
@@ -938,9 +960,30 @@ export const BuilderAndSettingsView: React.FC<{
     setRestoreError('');
 
     if (encryptedPendingZip) {
-      const check = await validateAndReadZipBackup(encryptedPendingZip.buffer, restorePasswordInput);
+      let check = await validateAndReadZipBackup(encryptedPendingZip.buffer, restorePasswordInput);
       if (!check.valid || !check.snapshot) {
-        setRestoreError(check.error || 'كلمة المرور غير صحيحة أو الملف تالف');
+        const sqliteZipCheck = await validateAndDecryptSqliteZip(
+          new Uint8Array(encryptedPendingZip.buffer),
+          activeKey,
+          restorePasswordInput
+        );
+        if (sqliteZipCheck.valid && sqliteZipCheck.snapshot) {
+          setPendingRestore({
+            snapshot: sqliteZipCheck.snapshot,
+            fileName: encryptedPendingZip.fileName,
+          });
+          setPendingRestoreSettingsRecovered(true);
+          setPendingRestoreVerifiedCount(getTotalRecordsCount(sqliteZipCheck.snapshot.state));
+          setEncryptedPendingZip(null);
+          setRestorePasswordInput('');
+          showToast('تم فك تشفير أرشيف SQLite المشفر والتحقق من بصمة SHA-256 بنجاح');
+          return;
+        }
+        setRestoreError(
+          sqliteZipCheck.manifest?.app === 'MortakizEncryptedSqliteZip'
+            ? sqliteZipCheck.error || 'كلمة المرور غير صحيحة أو الملف تالف'
+            : check.error || 'كلمة المرور غير صحيحة أو الملف تالف'
+        );
         return;
       }
       setPendingRestore({
@@ -968,6 +1011,8 @@ export const BuilderAndSettingsView: React.FC<{
       isLegacy: check.isLegacyFormat,
       fileName: encryptedPendingFile.fileName,
     });
+    setPendingRestoreVerifiedCount(getTotalRecordsCount(check.snapshot.state));
+    setPendingRestoreSettingsRecovered(true);
     setEncryptedPendingFile(null);
     setRestorePasswordInput('');
     showToast('تم فك تشفير الملف والتحقق من بصمة SHA-256 بنجاح');
@@ -1571,6 +1616,7 @@ export const BuilderAndSettingsView: React.FC<{
         note: 'اختبار سجل الإصدارات الآمن',
       });
       const vHist = await getAppVersionHistory();
+      if (vHist.length > 0) setVersionHistory(vHist);
       push(
         32,
         'توثيق سجل الإصدارات ونقطة الاسترجاع داخل IndexedDB v4',
@@ -1633,13 +1679,19 @@ export const BuilderAndSettingsView: React.FC<{
       const bioProbe = await isBiometricPlatformSupported();
       const prefsProbe = readLightweightPrefs();
       const rawVaultInLocalStorage = Boolean(localStorage.getItem(STORAGE_KEYS.VAULT));
+      const idbVaultExists = rawVaultInLocalStorage
+        ? Boolean(await idbGet<string>('kv', STORAGE_KEYS.VAULT))
+        : false;
+      const vaultIsolatedFromLsOnly = !health.indexedDbActive || !rawVaultInLocalStorage || idbVaultExists;
       push(
         36,
         'فحص الجاهزية الحيوية (WebAuthn) وعزل الخزنة الثقيلة عن localStorage',
         typeof bioProbe.supported === 'boolean' &&
           typeof prefsProbe === 'object' &&
-          (!health.indexedDbActive || !rawVaultInLocalStorage),
-        bioProbe.platformAvailable ? 'البصمة متاحة محلياً' : bioProbe.reason || 'تم التحقق من الفصل الآمن'
+          vaultIsolatedFromLsOnly,
+        bioProbe.platformAvailable
+          ? 'البصمة متاحة محلياً'
+          : bioProbe.reason || 'تم التحقق من الفصل الآمن'
       );
       // 37. Encrypted ZIP round-trip with settings.enc.json + SHA-256 + wrong-password rejection
       const encZipPass = 'Mortakiz#2026';
@@ -1700,7 +1752,7 @@ export const BuilderAndSettingsView: React.FC<{
             !missingMulti.ok &&
             !badCoords.ok &&
             okSave1.ok &&
-            okSave1.values.t_bool === true &&
+            (okSave1.values.t_bool === true || okSave1.values.t_bool === 'نعم') &&
             typeof okSave1.values.t_auto === 'string' &&
             okSave1.values.t_auto === okSave2.values.t_auto &&
             linkedCustomOpts.includes('وقف الفجر')

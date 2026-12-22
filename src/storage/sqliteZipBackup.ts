@@ -397,19 +397,37 @@ export async function validateAndDecryptSqliteZip(
   manifest?: AutoZipManifest;
   sqliteVerified?: boolean;
 }> {
+  let zip: JSZip;
   try {
-    const zip = await JSZip.loadAsync(zipBytes);
+    zip = await JSZip.loadAsync(zipBytes);
+  } catch {
+    return { valid: false, error: 'تعذر قراءة ملف ZIP — تأكد من أنه ملف أرشيف ZIP سليم.' };
+  }
+
+  let manifest: AutoZipManifest;
+  try {
     const manifestFile = zip.file('manifest.json');
     if (!manifestFile) {
       return { valid: false, error: 'أرشيف ZIP لا يحتوي على ملف manifest.json المعتمد.' };
     }
-    const manifest = JSON.parse(await manifestFile.async('string')) as AutoZipManifest;
-    if (manifest.app !== 'MortakizEncryptedSqliteZip') {
-      return { valid: false, error: 'هذا الملف ليس أرشيف SQLite مشفر خاص بنظام مرتكز.' };
-    }
+    manifest = JSON.parse(await manifestFile.async('string')) as AutoZipManifest;
+  } catch {
+    return { valid: false, error: 'ملف manifest.json داخل الأرشيف تالف أو غير صالح.' };
+  }
 
+  if (manifest.app !== 'MortakizEncryptedSqliteZip') {
+    return {
+      valid: false,
+      manifest,
+      error: 'هذا الملف ليس أرشيف SQLite مشفر خاص بنظام مرتكز.',
+    };
+  }
+
+  const isPasswordEncrypted = manifest.encryptedWith === 'password' && Boolean(manifest.saltB64);
+
+  try {
     let decryptKey: CryptoKey | null = null;
-    if (manifest.encryptedWith === 'password' && manifest.saltB64) {
+    if (isPasswordEncrypted && manifest.saltB64) {
       if (!password || !password.trim()) {
         return {
           valid: false,
@@ -426,9 +444,11 @@ export async function validateAndDecryptSqliteZip(
     if (!decryptKey) {
       return {
         valid: false,
-        needsPassword: true,
+        needsPassword: isPasswordEncrypted,
         manifest,
-        error: 'يرجى تأكيد كلمة المرور أو Face ID لفك تشفير النسخة.',
+        error: isPasswordEncrypted
+          ? 'يرجى إدخال كلمة مرور النسخة المشفرة.'
+          : 'هذا الأرشيف مشفر بمفتاح الخزنة الحالية — يرجى فتح الخزنة بنفس كلمة المرور الأصلية.',
       };
     }
 
@@ -469,8 +489,11 @@ export async function validateAndDecryptSqliteZip(
   } catch {
     return {
       valid: false,
-      needsPassword: true,
-      error: 'تعذر فك التشفير: تأكد من صحة كلمة المرور أو سلامة ملف النسخة.',
+      needsPassword: isPasswordEncrypted,
+      manifest,
+      error: isPasswordEncrypted
+        ? 'تعذر فك التشفير: تأكد من صحة كلمة مرور النسخة المشفرة.'
+        : 'تعذر فك التشفير بمفتاح الخزنة الحالية — قد تكون النسخة من جهاز أو كلمة مرور مختلفة أو الملف تالف.',
     };
   }
 }
